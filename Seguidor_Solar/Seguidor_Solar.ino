@@ -1,47 +1,84 @@
 /*
- * RECEPTOR SOLAR: modo MANUAL (joystick por ESP-NOW) + modo AUTOMÁTICO (cálculo astronómico)
- * ESP32 + TB6600 (NEMA = azimut) + L298N (motor DC = elevación)
+ * SEGUIDOR SOLAR - RECEPTOR (ESP32 de los motores)
+ * Manual (joystick) + Automático (cálculo astronómico) + RTC DS1302 + memoria de posición
+ * + página web con los datos del Monitor Serial.
  * Core ESP32 Arduino 3.x
  *
+ * LIBRERÍAS (Gestor de bibliotecas de Arduino IDE): "Rtc by Makuna" (trae ThreeWire y RtcDS1302).
+ * El resto (WiFi, WebServer, Preferences, ESP-NOW) viene con el core de ESP32.
+ *
  * MODOS
- *   - Botón del joystick (SW): alterna MANUAL <-> AUTOMÁTICO.
- *   - MANUAL: izquierda/derecha = NEMA, arriba/abajo = motor DC.
- *   - AUTOMÁTICO: calcula la posición del sol (azimut y elevación) con la hora
- *     y tus coordenadas, y mueve los motores hasta apuntar al sol.
- *   - LED (GPIO2): encendido = automático.
+ *   MANUAL      joystick: izquierda/derecha = NEMA, arriba/abajo = motor DC
+ *   AUTOMATICO  sigue al sol; de noche regresa a la posición 0
+ *   PARQUEO     va a la posición 0 y luego pasa a MANUAL (se cancela moviendo el joystick)
+ *   Botón del joystick: MANUAL <-> AUTOMATICO.  LED (GPIO2) encendido = automático.
  *
- * HORA: se obtiene por WiFi (NTP) una sola vez al encender y después corre con el reloj
- * interno. Si no hay WiFi al arrancar, el modo automático queda deshabilitado.
+ * HORA
+ *   Al encender intenta sincronizar por WiFi (NTP) y actualiza el RTC.
+ *   Si no hay WiFi, usa la hora del RTC (guardada en UTC).
+ *   Sin ninguna de las dos, el modo automático no se puede activar.
  *
- * ¡PASO OBLIGATORIO ANTES DE ACTIVAR EL AUTOMÁTICO!
- * Los motores no tienen sensores de posición: el sistema asume que AL ENCENDER el panel
- * apunta a AZ_INICIAL (azimut) y EL_INICIAL (inclinación). Con el joystick (modo manual),
- * deja el panel en esa posición ANTES de pulsar el botón para pasar a automático.
+ * POSICIÓN
+ *   La posición estimada del panel (y la corrección de los LDR) se guarda en dos lugares:
+ *   - RAM del DS1302 (31 bytes con pila): hasta una vez por segundo, sin desgaste.
+ *   - Flash del ESP32 (respaldo): cada 2 min mientras se mueve y 3 s después de detenerse.
+ *   Al encender usa la RAM del RTC si es válida; si no, la flash. Tras un corte de luz
+ *   continúa desde ahí. Si mueves el panel a mano con los motores apagados, o cambias el
+ *   microstepping, usa el botón "Fijar posición actual como 0" de la página web.
+ *
+ * LDR (corrección fina en modo automático)
+ *   El cálculo astronómico lleva el panel cerca del sol; los 4 LDR corrigen el error
+ *   restante (desalineación, error acumulado del motor DC). La corrección es lenta,
+ *   está limitada a ±CORR_MAX grados, se ignora con poca luz o nublado, y se guarda
+ *   en flash. En manual y en parqueo los LDR solo se leen (se ven en la página).
+ *
+ * PÁGINA WEB
+ *   El ESP32 crea su propia red WiFi (AP_SSID / AP_PASS). Conecta el celular y abre
+ *   http://192.168.4.1
  *
  * CONEXIONES
  *   L298N:  ENA -> GPIO25 (sin jumper), IN1 -> GPIO26, IN2 -> GPIO27, GND común
  *   TB6600: PUL+ -> GPIO18, DIR+ -> GPIO19, ENA+ -> GPIO21 (PUL-, DIR-, ENA- a GND)
+ *   RTC (módulo verde DS1302): VCC -> 3V3, GND -> GND,
+ *           CLK -> GPIO16, DAT -> GPIO17, RST -> GPIO4  (RST es la selección del chip, no un reinicio)
+ *   LDR (cada uno: 3V3 -> LDR -> nodo -> 10k -> GND, y el nodo va al pin):
+ *           arriba-izquierda (TL) -> GPIO32     arriba-derecha (TR) -> GPIO33
+ *           abajo-izquierda  (BL) -> GPIO34     abajo-derecha  (BR) -> GPIO35
+ *           Con una cruz opaca entre los 4, vistos desde el frente del panel.
  */
 
 #include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <ThreeWire.h>
+#include <RtcDS1302.h>
 #include <esp_now.h>
-#include <esp_wifi.h>
 #include <esp_mac.h>
 #include <time.h>
+#include <sys/time.h>
 #include <math.h>
 
+// Debe ir ANTES de cualquier función: Arduino IDE genera prototipos automáticos arriba
+// del archivo y las funciones que usan "Modo" fallarían si el tipo se declara después.
+enum Modo { MANUAL, AUTOMATICO, PARQUEO };
+
 // =================== CONFIGURACIÓN (EDITA ESTO) ===================
+// WiFi de tu casa: solo se usa al encender para obtener la hora (NTP)
 const char* WIFI_SSID = "Chapingo 2.0";
-const char* WIFI_PASS = "Chapingo"; 
+const char* WIFI_PASS = "Chapingo";
+
+// Red propia del ESP32 para la página web (la contraseña debe tener 8 caracteres o más)
+const char* AP_SSID = "SeguidorSolar";
+const char* AP_PASS = "solar1234";
 
 // Tus coordenadas (grados decimales; sur y oeste son negativos). Ejemplo: CDMX
 const double LATITUD  = 19.4326;
 const double LONGITUD = -99.1332;
-const long   GMT_OFFSET_S = -6 * 3600;     // México (zona centro) = UTC-6
+const char*  TZ_STRING = "CST6";   // solo para mostrar la hora local (México centro = UTC-6)
 
-// Posición al encender
+// Posición 0 (la posición de reposo / inicial)
 const double AZ_INICIAL = 180.0;   // 180 = sur, 90 = este, 270 = oeste, 0 = norte
-const double EL_INICIAL = 0.0;     // inclinación del panel al encender (0 = horizontal, 90 = vertical)
+const double EL_INICIAL = 0.0;     // inclinación en la posición 0 (0 = horizontal, 90 = vertical)
 
 const bool INICIAR_EN_AUTO = false; // false = siempre arranca en manual (recomendado)
 
@@ -55,8 +92,28 @@ const bool   INVERTIR_NEMA = false;
 const double EL_MIN = 0.0;               // límite mecánico inferior (grados)
 const double EL_MAX = 90.0;              // límite mecánico superior (grados)
 const double GRADOS_POR_SEG_DC = 5.0;    // °/s a PWM 255. ¡CALIBRA! (mide cuánto se mueve en 5 s)
-const double TOL_EL = 1.0;               // tolerancia de elevación en modo automático (grados)
+const double TOL_EL = 1.0;               // tolerancia de elevación (grados)
 const bool   INVERTIR_DC = false;
+
+// ---- RTC ----
+const int RTC_CLK = 16;
+const int RTC_DAT = 17;
+const int RTC_RST = 4;     // CE del DS1302
+
+// ---- LDR ----
+const bool   USAR_LDR = true;            // false = los LDR solo se muestran, no corrigen
+const int    LDR_TL = 32, LDR_TR = 33, LDR_BL = 34, LDR_BR = 35;
+const int    LDR_UMBRAL_SOL = 1200;      // promedio mínimo (0-4095) para considerar sol directo. ¡AJUSTA mirando los valores!
+const double LDR_EL_MIN = 10.0;          // solo corrige si el sol está a más de estos grados de elevación
+const double LDR_TOL = 0.05;             // desbalance relativo mínimo (5 %) para corregir
+const double LDR_PASO_GRADOS = 0.1;      // cuánto corrige en cada ajuste
+const unsigned long LDR_PERIODO_CORR_MS = 2000;   // un ajuste cada 2 s como máximo
+const double CORR_MAX = 5.0;             // corrección máxima acumulada (grados) en cada eje
+const bool   LDR_INVERTIR_AZ = false;    // pon true si el panel se aleja del sol en horizontal
+const bool   LDR_INVERTIR_EL = false;    // pon true si se aleja en vertical
+
+// Automático: el NEMA se mueve si falta al menos este número de pasos (en bloques de hasta 20)
+const int PASOS_UMBRAL_AUTO = 4;
 // ====================================================================
 
 const double PASOS_POR_GRADO = PASOS_REV_MOTOR * RELACION_REDUCTOR / 360.0;
@@ -69,13 +126,18 @@ const int LED_PIN = 2;
 
 const int PWM_FREQ = 1000, PWM_RES = 8;
 const int PWM_MIN  = 90;     // PWM mínimo para que el motor DC arranque
-const int PWM_AUTO = 220;    // PWM usado en modo automático
+const int PWM_AUTO = 220;    // PWM usado en automático y parqueo
 
-// Manual NEMA: intervalo entre pasos (µs)
-const unsigned long INTERVALO_LENTO_US = 2000, INTERVALO_RAPIDO_US = 300;
-// Automático NEMA
-const int PASOS_POR_BLOQUE = 20;
+const unsigned long INTERVALO_LENTO_US = 2000, INTERVALO_RAPIDO_US = 300;   // NEMA manual
+const int PASOS_POR_BLOQUE = 20;                                            // NEMA automático
 const int PULSO_US = 600;
+
+// ---------- Objetos ----------
+ThreeWire rtcWire(RTC_DAT, RTC_CLK, RTC_RST);   // IO, SCLK, CE
+RtcDS1302<ThreeWire> Rtc(rtcWire);
+const uint32_t EPOCH_2000 = 946684800UL;        // segundos entre 1970 y 2000 (el RTC cuenta desde 2000)
+WebServer server(80);
+Preferences prefs;
 
 // ---------- Datos del joystick ----------
 struct __attribute__((packed)) Paquete {
@@ -100,9 +162,7 @@ void onRecibir(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 }
 
 // ---------- Estado ----------
-enum Modo { MANUAL, AUTOMATICO };
 Modo modo = MANUAL;
-bool horaValida = false;
 
 long   posNema = 0;                // pasos desde AZ_INICIAL (+ = azimut creciente)
 double elActual = EL_INICIAL;      // elevación estimada del panel (grados)
@@ -112,6 +172,84 @@ long   objPasos = 0;
 double objElClamp = 0;
 bool   solArriba = false;
 unsigned long ultimoCalculoSol = 0;
+
+double corrAz = 0, corrEl = 0;     // corrección fina acumulada por los LDR (grados)
+int    ldr[4] = {0, 0, 0, 0};      // TL, TR, BL, BR (0-4095, más alto = más luz)
+const char* ldrEstado = "inactivo";
+float  guardadoCAz = 0, guardadoCEl = 0;
+unsigned long ultimoGuardadoCorr = 0;
+
+bool rtcOk = false;
+const char* fuenteHora = "ninguna";
+unsigned long parqueoInicio = 0;
+unsigned long ultimoMov = 0;
+
+// Posición guardada en flash
+long   guardadoNema = 0;
+float  guardadoEl = 0;
+unsigned long ultimoGuardado = 0;
+
+const char* nombreModo() {
+  switch (modo) {
+    case AUTOMATICO: return "AUTOMATICO";
+    case PARQUEO:    return "PARQUEO";
+    default:         return "MANUAL";
+  }
+}
+
+// ---------- Hora ----------
+bool horaOk() { return time(nullptr) >= 1700000000; }
+
+void ponerHoraSistema(time_t t) {
+  struct timeval tv;
+  tv.tv_sec = t;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+}
+
+bool cargarHoraRTC() {
+  if (!rtcOk || !Rtc.GetIsRunning() || !Rtc.IsDateTimeValid()) return false;
+  RtcDateTime n = Rtc.GetDateTime();
+  if (n.Year() < 2024) return false;      // RTC sin hora válida (pila agotada)
+  ponerHoraSistema((time_t)(n.TotalSeconds() + EPOCH_2000));
+  return true;
+}
+
+bool sincronizarNTP() {
+  if (strcmp(WIFI_SSID, "TU_WIFI") == 0) {
+    Serial.println("WiFi no configurado: se omite NTP.");
+    return false;
+  }
+  Serial.print("Conectando a WiFi para sincronizar la hora");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+  bool ok = false;
+  if (WiFi.status() == WL_CONNECTED) {
+    ponerHoraSistema(0);   // para saber con certeza que la hora nueva viene de NTP
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    t0 = millis();
+    while (!horaOk() && millis() - t0 < 10000) delay(250);
+    ok = horaOk();
+  }
+  WiFi.disconnect(true);
+  delay(100);
+  return ok;
+}
+
+String horaLocal() {
+  time_t t = time(nullptr);
+  struct tm tmv;
+  localtime_r(&t, &tmv);
+  char b[32];
+  strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &tmv);
+  return String(b);
+}
 
 // ---------- Posición del sol ----------
 void posicionSolar(time_t t, double &azGrados, double &elGrados) {
@@ -144,13 +282,146 @@ void calcularObjetivo() {
   posicionSolar(time(nullptr), objAz, objEl);
   solArriba = objEl > 0.0;
 
-  double diff = objAz - AZ_INICIAL;
+  // El objetivo del panel = posición del sol + corrección fina de los LDR
+  double diff = (objAz + corrAz) - AZ_INICIAL;
   while (diff > 180.0) diff -= 360.0;
   while (diff < -180.0) diff += 360.0;
   diff = constrain(diff, -AZ_MAX_DESVIO, AZ_MAX_DESVIO);
   objPasos = lround(diff * PASOS_POR_GRADO);
 
-  objElClamp = constrain(objEl, EL_MIN, EL_MAX);
+  objElClamp = constrain(objEl + corrEl, EL_MIN, EL_MAX);
+}
+
+// ---------- Memoria de posición ----------
+void guardarPosicion(bool forzar = false) {
+  unsigned long ahora = millis();
+  if (!forzar && ahora - ultimoGuardado < 120000UL) return;
+  ultimoGuardado = ahora;
+  if (posNema == guardadoNema && fabs(elActual - guardadoEl) < 0.01) return;
+  prefs.putLong("nema", posNema);
+  prefs.putFloat("el", (float)elActual);
+  guardadoNema = posNema;
+  guardadoEl = (float)elActual;
+}
+
+// ---------- RAM del RTC (DS1302: 31 bytes respaldados por la pila) ----------
+// Formato (18 bytes): [0]=marca, [1..4]=pasos NEMA, [5..8]=elevación, [9..12]=corr. az,
+// [13..16]=corr. el, [17]=verificación (XOR). Si la escritura se interrumpe, la
+// verificación falla y se usa la flash.
+const uint8_t RAM_MARCA = 0xA5;
+const int RAM_LEN = 18;
+uint8_t ramCache[RAM_LEN];
+bool ramCacheValido = false;
+
+void ramEmpaquetar(uint8_t *b) {
+  int32_t p = (int32_t)posNema;
+  float e = (float)elActual, ca = (float)corrAz, ce = (float)corrEl;
+  b[0] = RAM_MARCA;
+  memcpy(b + 1, &p, 4);
+  memcpy(b + 5, &e, 4);
+  memcpy(b + 9, &ca, 4);
+  memcpy(b + 13, &ce, 4);
+  uint8_t x = 0x5C;
+  for (int i = 0; i < RAM_LEN - 1; i++) x ^= b[i];
+  b[RAM_LEN - 1] = x;
+}
+
+bool leerRam() {
+  if (!rtcOk) return false;
+  uint8_t b[RAM_LEN];
+  for (int i = 0; i < RAM_LEN; i++) b[i] = Rtc.GetMemory((uint8_t)i);
+  uint8_t x = 0x5C;
+  for (int i = 0; i < RAM_LEN - 1; i++) x ^= b[i];
+  if (b[0] != RAM_MARCA || b[RAM_LEN - 1] != x) return false;
+
+  int32_t p;
+  float e, ca, ce;
+  memcpy(&p, b + 1, 4);
+  memcpy(&e, b + 5, 4);
+  memcpy(&ca, b + 9, 4);
+  memcpy(&ce, b + 13, 4);
+  if (!isfinite(e) || !isfinite(ca) || !isfinite(ce)) return false;
+
+  posNema  = constrain((long)p, -LIMITE_PASOS, LIMITE_PASOS);
+  elActual = constrain((double)e, EL_MIN, EL_MAX);
+  corrAz   = constrain((double)ca, -CORR_MAX, CORR_MAX);
+  corrEl   = constrain((double)ce, -CORR_MAX, CORR_MAX);
+  memcpy(ramCache, b, RAM_LEN);
+  ramCacheValido = true;
+  return true;
+}
+
+void guardarRam(bool forzar = false) {
+  static unsigned long ult = 0;
+  if (!rtcOk) return;
+  unsigned long ahora = millis();
+  if (!forzar && ahora - ult < 1000) return;   // como máximo una vez por segundo
+  ult = ahora;
+
+  uint8_t b[RAM_LEN];
+  ramEmpaquetar(b);
+  if (ramCacheValido && memcmp(b, ramCache, RAM_LEN) == 0) return;   // nada cambió
+  for (int i = 0; i < RAM_LEN; i++) {
+    if (!ramCacheValido || b[i] != ramCache[i]) Rtc.SetMemory((uint8_t)i, b[i]);
+  }
+  memcpy(ramCache, b, RAM_LEN);
+  ramCacheValido = true;
+}
+
+void guardarCorreccion(bool forzar = false) {
+  unsigned long ahora = millis();
+  if (!forzar && ahora - ultimoGuardadoCorr < 600000UL) return;   // máximo una vez cada 10 min
+  ultimoGuardadoCorr = ahora;
+  if (fabs(corrAz - guardadoCAz) < 0.05 && fabs(corrEl - guardadoCEl) < 0.05) return;
+  prefs.putFloat("caz", (float)corrAz);
+  prefs.putFloat("cel", (float)corrEl);
+  guardadoCAz = (float)corrAz;
+  guardadoCEl = (float)corrEl;
+}
+
+// ---------- LDR: lectura y corrección fina ----------
+void leerLDR() {
+  const int pines[4] = {LDR_TL, LDR_TR, LDR_BL, LDR_BR};
+  for (int k = 0; k < 4; k++) {
+    long s = 0;
+    for (int i = 0; i < 16; i++) s += analogRead(pines[k]);
+    ldr[k] = (int)(s / 16);
+  }
+}
+
+void actualizarCorreccionLDR(unsigned long ahora) {
+  static unsigned long ultLectura = 0, ultCorreccion = 0;
+  if (ahora - ultLectura < 250) return;
+  ultLectura = ahora;
+  leerLDR();
+
+  if (!USAR_LDR) { ldrEstado = "desactivado"; return; }
+
+  long suma = (long)ldr[0] + ldr[1] + ldr[2] + ldr[3];
+  long prom = suma / 4;
+
+  if (modo != AUTOMATICO)               { ldrEstado = "en espera (no está en automático)"; return; }
+  if (!solArriba || objEl < LDR_EL_MIN) { ldrEstado = "ignorado (sol bajo)"; return; }
+  if (prom < LDR_UMBRAL_SOL)            { ldrEstado = "ignorado (poca luz / nublado)"; return; }
+  if (ahora - ultimoMov < 1500)         { ldrEstado = "esperando (motores en movimiento)"; return; }
+
+  ldrEstado = "activo";
+  if (ahora - ultCorreccion < LDR_PERIODO_CORR_MS) return;
+  ultCorreccion = ahora;
+
+  double errX = (double)((ldr[1] + ldr[3]) - (ldr[0] + ldr[2])) / suma;   // + = más luz a la derecha
+  double errY = (double)((ldr[0] + ldr[1]) - (ldr[2] + ldr[3])) / suma;   // + = más luz arriba
+  if (LDR_INVERTIR_AZ) errX = -errX;
+  if (LDR_INVERTIR_EL) errY = -errY;
+
+  if (fabs(errX) > LDR_TOL) corrAz += (errX > 0 ? LDR_PASO_GRADOS : -LDR_PASO_GRADOS);
+  if (fabs(errY) > LDR_TOL) corrEl += (errY > 0 ? LDR_PASO_GRADOS : -LDR_PASO_GRADOS);
+  corrAz = constrain(corrAz, -CORR_MAX, CORR_MAX);
+  corrEl = constrain(corrEl, -CORR_MAX, CORR_MAX);
+
+  if (fabs(corrAz) >= CORR_MAX || fabs(corrEl) >= CORR_MAX) {
+    ldrEstado = "activo (corrección al límite: revisa la alineación)";
+  }
 }
 
 // ---------- Motor DC ----------
@@ -170,6 +441,7 @@ void dcMover(int dir, int pwm, unsigned long dt) {   // dir: +1 sube, -1 baja
   digitalWrite(IN2_PIN, sube ? LOW : HIGH);
   ledcWrite(ENA_PIN, pwm);
   elActual += dir * (dt / 1000.0) * GRADOS_POR_SEG_DC * (pwm / 255.0);
+  ultimoMov = millis();
 }
 
 // ---------- NEMA ----------
@@ -182,10 +454,29 @@ bool nemaPaso(int dir, unsigned int altoUs, unsigned int bajoUs) {   // dir: +1 
   digitalWrite(PUL_PIN, LOW);
   if (bajoUs) delayMicroseconds(bajoUs);
   posNema += dir;
+  ultimoMov = millis();
   return true;
 }
 
-// ---------- Modo manual ----------
+// ---------- Cambio de modo ----------
+bool cambiarModo(Modo m) {
+  if (m == AUTOMATICO && !horaOk()) {
+    Serial.println("Sin hora válida: no se puede activar el modo automático");
+    return false;
+  }
+  modo = m;
+  dcParar();
+  if (m == AUTOMATICO) calcularObjetivo();
+  if (m == PARQUEO) parqueoInicio = millis();
+  digitalWrite(LED_PIN, modo == AUTOMATICO);
+  guardarPosicion(true);
+  guardarCorreccion(true);
+  guardarRam(true);
+  Serial.printf("-> Modo %s\n", nombreModo());
+  return true;
+}
+
+// ---------- Modos ----------
 unsigned long ultimoPasoUs = 0;
 
 void modoManual(unsigned long dt, int x, int y) {
@@ -202,20 +493,15 @@ void modoManual(unsigned long dt, int x, int y) {
   }
 }
 
-// ---------- Modo automático ----------
 void modoAutomatico(unsigned long dt) {
-  if (millis() - ultimoCalculoSol >= 1000) {
-    ultimoCalculoSol = millis();
-    calcularObjetivo();
-  }
-
-  // De noche: regresa a la posición 0 (AZ_INICIAL y EL_INICIAL) y espera al amanecer
-  long destinoPasos = solArriba ? objPasos : 0;
-  double destinoEl  = solArriba ? objElClamp : EL_INICIAL;
+  // De día sigue al sol; de noche regresa a la posición 0
+  long   destinoPasos = solArriba ? objPasos : 0;
+  double destinoEl    = solArriba ? objElClamp : EL_INICIAL;
 
   long errPasos = destinoPasos - posNema;
-  if (labs(errPasos) >= PASOS_POR_BLOQUE) {
-    for (int i = 0; i < PASOS_POR_BLOQUE; i++) nemaPaso(errPasos > 0 ? +1 : -1, PULSO_US, PULSO_US);
+  if (labs(errPasos) >= PASOS_UMBRAL_AUTO) {
+    long n = min(labs(errPasos), (long)PASOS_POR_BLOQUE);
+    for (long i = 0; i < n; i++) nemaPaso(errPasos > 0 ? +1 : -1, PULSO_US, PULSO_US);
   }
 
   double errEl = destinoEl - elActual;
@@ -223,43 +509,165 @@ void modoAutomatico(unsigned long dt) {
   else dcParar();
 }
 
-// ---------- Hora por WiFi ----------
-bool sincronizarHora() {
-  Serial.print("Conectando a WiFi para sincronizar la hora");
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
-    delay(250);
-    Serial.print(".");
-  }
-  Serial.println();
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("No se pudo conectar al WiFi. Modo automático deshabilitado.");
-    return false;
+void modoParqueo(unsigned long dt) {
+  long errPasos = -posNema;
+  bool nemaListo = labs(errPasos) < PASOS_POR_BLOQUE;
+  if (!nemaListo) {
+    for (int i = 0; i < PASOS_POR_BLOQUE; i++) nemaPaso(errPasos > 0 ? +1 : -1, PULSO_US, PULSO_US);
   }
 
-  configTime(GMT_OFFSET_S, 0, "pool.ntp.org", "time.google.com");
-  t0 = millis();
-  while (time(nullptr) < 1700000000 && millis() - t0 < 15000) delay(250);
-  bool ok = time(nullptr) >= 1700000000;
+  double errEl = EL_INICIAL - elActual;
+  bool elListo = fabs(errEl) <= TOL_EL;
+  if (!elListo) dcMover(errEl > 0 ? +1 : -1, PWM_AUTO, dt);
+  else dcParar();
 
-  // Desconecta del router para que ESP-NOW use el canal 1 (igual que el transmisor)
-  WiFi.disconnect(true);
-  delay(100);
-  WiFi.mode(WIFI_STA);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-
-  if (ok) {
-    struct tm info;
-    getLocalTime(&info);
-    Serial.println(&info, "Hora sincronizada: %Y-%m-%d %H:%M:%S");
-  } else {
-    Serial.println("No se pudo obtener la hora. Modo automático deshabilitado.");
+  if ((nemaListo && elListo) || millis() - parqueoInicio > 300000UL) {
+    cambiarModo(MANUAL);
   }
-  return ok;
 }
 
+// ---------- Página web ----------
+const char PAGINA[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Seguidor solar</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--tx:#1b1f24;--mut:#667085;--ac:#e08a00;--bd:#e3e6ea}
+@media(prefers-color-scheme:dark){:root{--bg:#14171a;--card:#1d2125;--tx:#e8eaed;--mut:#9aa3ad;--bd:#2b3036}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--tx);font:16px system-ui,sans-serif;max-width:560px;margin:auto}
+h1{font-size:1.25rem;margin:4px 0 12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.c{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px}
+.c small{display:block;color:var(--mut);font-size:.75rem;margin-bottom:2px}
+.c b{font-size:1.2rem;font-variant-numeric:tabular-nums}
+.w{grid-column:1/-1}
+.modo{font-size:1.5rem;color:var(--ac)}
+button{font:inherit;padding:12px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);cursor:pointer}
+button.p{background:var(--ac);color:#fff;border-color:var(--ac)}
+.b{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+#msg{margin-top:10px;color:var(--mut);font-size:.85rem;min-height:1.2em}
+</style></head><body>
+<h1>Seguidor solar</h1>
+<div class="grid">
+<div class="c w"><small>Modo</small><b class="modo" id="modo">-</b></div>
+<div class="c"><small>Sol: azimut</small><b id="solAz">-</b></div>
+<div class="c"><small>Sol: elevación</small><b id="solEl">-</b></div>
+<div class="c"><small>Panel: azimut</small><b id="panAz">-</b></div>
+<div class="c"><small>Panel: elevación</small><b id="panEl">-</b></div>
+<div class="c"><small>Pasos NEMA</small><b id="pasos">-</b></div>
+<div class="c"><small>Joystick</small><b id="joy">-</b></div>
+<div class="c w"><small>LDR (arriba-izq, arriba-der, abajo-izq, abajo-der)</small><b id="ldr">-</b></div>
+<div class="c"><small>Corrección LDR (az / el)</small><b id="corr">-</b></div>
+<div class="c"><small>Estado LDR</small><b id="ldrE" style="font-size:.9rem">-</b></div>
+<div class="c w"><small>Hora local</small><b id="hora">-</b></div>
+<div class="c"><small>Fuente de la hora</small><b id="fuente">-</b></div>
+<div class="c"><small>RTC</small><b id="rtc">-</b></div>
+</div>
+<div class="b">
+<button class="p" onclick="act('/modo?m=auto')">Automático</button>
+<button onclick="act('/modo?m=manual')">Manual</button>
+<button onclick="act('/parquear')">Ir a posición 0</button>
+<button onclick="if(confirm('¿El panel está físicamente en la posición 0?'))act('/cero')">Fijar posición actual como 0</button>
+<button style="grid-column:1/-1" onclick="act('/corr0')">Reiniciar corrección de los LDR</button>
+</div>
+<div id="msg"></div>
+<script>
+const $=i=>document.getElementById(i);
+const f=(v,d)=>Number(v).toFixed(d)+'°';
+async function act(u){
+  try{const r=await fetch(u,{method:'POST'});$('msg').textContent=await r.text();}
+  catch(e){$('msg').textContent='Sin conexión';}
+  tick();
+}
+async function tick(){
+  try{
+    const d=await (await fetch('/datos')).json();
+    $('modo').textContent=d.modo;
+    $('solAz').textContent=d.horaOk?f(d.solAz,1):'-';
+    $('solEl').textContent=d.horaOk?f(d.solEl,1):'-';
+    $('panAz').textContent=f(d.panelAz,1);
+    $('panEl').textContent=f(d.panelEl,1);
+    $('pasos').textContent=d.pasos;
+    $('joy').textContent=d.joy?('x '+d.joyX+'  y '+d.joyY):'sin señal';
+    $('ldr').textContent=d.ldr.join('  ');
+    $('corr').textContent=f(d.corrAz,1)+' / '+f(d.corrEl,1);
+    $('ldrE').textContent=d.ldrEstado;
+    $('hora').textContent=d.horaOk?d.hora:'sin hora válida';
+    $('fuente').textContent=d.fuente;
+    $('rtc').textContent=d.rtc;
+  }catch(e){$('modo').textContent='Sin conexión';}
+}
+setInterval(tick,1000);tick();
+</script></body></html>
+)rawliteral";
+
+void hRaiz() {
+  server.send(200, "text/html; charset=utf-8", PAGINA);
+}
+
+void hDatos() {
+  bool senalOk = (millis() - ultimoPaquete) <= TIMEOUT_MS;
+  double panelAz = fmod(AZ_INICIAL + posNema / PASOS_POR_GRADO, 360.0);
+  if (panelAz < 0) panelAz += 360.0;
+  const char* estadoRtc = !rtcOk ? "no detectado" : (Rtc.GetIsRunning() ? "ok" : "detenido");
+
+  char buf[800];
+  snprintf(buf, sizeof(buf),
+    "{\"modo\":\"%s\",\"horaOk\":%s,\"hora\":\"%s\",\"fuente\":\"%s\",\"rtc\":\"%s\","
+    "\"solAz\":%.2f,\"solEl\":%.2f,\"panelAz\":%.2f,\"panelEl\":%.2f,\"pasos\":%ld,"
+    "\"joy\":%s,\"joyX\":%d,\"joyY\":%d,"
+    "\"ldr\":[%d,%d,%d,%d],\"corrAz\":%.2f,\"corrEl\":%.2f,\"ldrEstado\":\"%s\"}",
+    nombreModo(), horaOk() ? "true" : "false", horaLocal().c_str(), fuenteHora, estadoRtc,
+    objAz, objEl, panelAz, elActual, posNema,
+    senalOk ? "true" : "false", (int)joyX, (int)joyY,
+    ldr[0], ldr[1], ldr[2], ldr[3], corrAz, corrEl, ldrEstado);
+  server.send(200, "application/json", buf);
+}
+
+void hModo() {
+  String m = server.arg("m");
+  if (m == "auto") {
+    if (cambiarModo(AUTOMATICO)) server.send(200, "text/plain; charset=utf-8", "Modo automático activado");
+    else server.send(409, "text/plain; charset=utf-8", "No hay hora válida: no se puede activar el automático");
+  } else if (m == "manual") {
+    cambiarModo(MANUAL);
+    server.send(200, "text/plain; charset=utf-8", "Modo manual activado");
+  } else {
+    server.send(400, "text/plain; charset=utf-8", "Modo desconocido");
+  }
+}
+
+void hParquear() {
+  cambiarModo(PARQUEO);
+  server.send(200, "text/plain; charset=utf-8", "Yendo a la posición 0...");
+}
+
+void hCero() {
+  if (modo != MANUAL) {
+    server.send(409, "text/plain; charset=utf-8", "Cambia a modo manual primero");
+    return;
+  }
+  posNema = 0;
+  elActual = EL_INICIAL;
+  guardarPosicion(true);
+  guardarRam(true);
+  server.send(200, "text/plain; charset=utf-8", "Posición actual fijada como 0");
+}
+
+void hCorr0() {
+  corrAz = 0;
+  corrEl = 0;
+  prefs.putFloat("caz", 0.0f);
+  prefs.putFloat("cel", 0.0f);
+  guardadoCAz = 0;
+  guardadoCEl = 0;
+  guardarRam(true);
+  server.send(200, "text/plain; charset=utf-8", "Corrección de los LDR reiniciada");
+}
+
+// ---------- Setup ----------
 void setup() {
   Serial.begin(115200);
 
@@ -275,10 +683,62 @@ void setup() {
 
   pinMode(LED_PIN, OUTPUT);
 
-  horaValida = sincronizarHora();
+  prefs.begin("solar", false);
+  analogReadResolution(12);
 
-  WiFi.mode(WIFI_STA);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  // RTC DS1302 (no tiene detección propia: se comprueba escribiendo y leyendo su RAM)
+  Rtc.Begin();
+  Rtc.SetIsWriteProtected(false);
+  Rtc.SetMemory((uint8_t)30, (uint8_t)0x5A);
+  bool prueba1 = (Rtc.GetMemory((uint8_t)30) == 0x5A);
+  Rtc.SetMemory((uint8_t)30, (uint8_t)0xA5);
+  bool prueba2 = (Rtc.GetMemory((uint8_t)30) == 0xA5);
+  rtcOk = prueba1 && prueba2;
+  Serial.println(rtcOk ? "RTC DS1302 detectado" : "RTC NO responde (revisa CLK/DAT/RST y la alimentación)");
+
+  // Posición guardada: primero la RAM del RTC; si no es válida, la flash
+  long   flNema = constrain(prefs.getLong("nema", 0), -LIMITE_PASOS, LIMITE_PASOS);
+  double flEl   = constrain((double)prefs.getFloat("el", (float)EL_INICIAL), EL_MIN, EL_MAX);
+  double flCAz  = constrain((double)prefs.getFloat("caz", 0.0f), -CORR_MAX, CORR_MAX);
+  double flCEl  = constrain((double)prefs.getFloat("cel", 0.0f), -CORR_MAX, CORR_MAX);
+  guardadoNema = flNema;                 // lo que hay en flash, para actualizarla si difiere
+  guardadoEl   = (float)flEl;
+  guardadoCAz  = (float)flCAz;
+  guardadoCEl  = (float)flCEl;
+  if (leerRam()) {
+    Serial.println("Posición recuperada de la RAM del RTC");
+  } else {
+    posNema = flNema;
+    elActual = flEl;
+    corrAz = flCAz;
+    corrEl = flCEl;
+    Serial.println("Posición recuperada de la flash (la RAM del RTC no era válida)");
+  }
+  Serial.printf("Posición: nema=%ld pasos, elevación=%.1f° | corrección LDR: az=%.1f° el=%.1f°\n",
+                posNema, elActual, corrAz, corrEl);
+
+  // Hora: NTP -> RTC
+  if (sincronizarNTP()) {
+    fuenteHora = "NTP";
+    if (rtcOk) {
+      Rtc.SetIsWriteProtected(false);
+      Rtc.SetDateTime(RtcDateTime((uint32_t)time(nullptr) - EPOCH_2000));   // el RTC guarda UTC
+      Rtc.SetIsRunning(true);
+      Serial.println("RTC actualizado desde NTP");
+    }
+  } else if (cargarHoraRTC()) {
+    fuenteHora = "RTC";
+  }
+  setenv("TZ", TZ_STRING, 1);
+  tzset();
+  if (horaOk()) Serial.printf("Hora (%s): %s\n", fuenteHora, horaLocal().c_str());
+  else Serial.println("SIN HORA VÁLIDA: el modo automático está deshabilitado");
+
+  // WiFi propio (página web) + ESP-NOW, ambos en canal 1
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
+  Serial.printf("Página web: red '%s' -> http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   Serial.printf("MAC de este ESP32: %02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -290,16 +750,27 @@ void setup() {
     esp_now_register_recv_cb(onRecibir);
   }
 
-  if (INICIAR_EN_AUTO && horaValida) modo = AUTOMATICO;
-  digitalWrite(LED_PIN, modo == AUTOMATICO);
-  Serial.println(modo == AUTOMATICO ? "Modo AUTOMATICO" : "Modo MANUAL");
+  server.on("/", HTTP_GET, hRaiz);
+  server.on("/datos", HTTP_GET, hDatos);
+  server.on("/modo", HTTP_POST, hModo);
+  server.on("/parquear", HTTP_POST, hParquear);
+  server.on("/cero", HTTP_POST, hCero);
+  server.on("/corr0", HTTP_POST, hCorr0);
+  server.begin();
+
+  if (INICIAR_EN_AUTO) cambiarModo(AUTOMATICO);
+  Serial.printf("Modo %s\n", nombreModo());
 }
 
+// ---------- Loop ----------
 void loop() {
   static unsigned long ultimoLoop = millis();
   static uint8_t btnPrev = 0;
   static unsigned long ultimoToggle = 0;
   static unsigned long ultimoPrint = 0;
+  static unsigned long ultimoRtc = 0;
+
+  server.handleClient();
 
   unsigned long ahora = millis();
   unsigned long dt = ahora - ultimoLoop;
@@ -310,34 +781,49 @@ void loop() {
   int y = senalOk ? joyY : 0;
   uint8_t btn = senalOk ? joyBtn : 0;
 
-  // Botón: alterna manual / automático
+  // Posición del sol (cada segundo, en cualquier modo, para mostrarla)
+  if (horaOk() && ahora - ultimoCalculoSol >= 1000) {
+    ultimoCalculoSol = ahora;
+    calcularObjetivo();
+  }
+
+  // LDR: lectura y corrección fina (solo corrige en modo automático)
+  actualizarCorreccionLDR(ahora);
+
+  // Corrige el reloj interno con el RTC cada 10 minutos
+  if (ahora - ultimoRtc > 600000UL) {
+    ultimoRtc = ahora;
+    cargarHoraRTC();
+  }
+
+  // Botón del joystick: MANUAL <-> AUTOMATICO
   if (btn && !btnPrev && ahora - ultimoToggle > 400) {
     ultimoToggle = ahora;
-    if (modo == MANUAL) {
-      if (horaValida) {
-        modo = AUTOMATICO;
-        ultimoCalculoSol = 0;
-        dcParar();
-        Serial.println("-> Modo AUTOMATICO");
-      } else {
-        Serial.println("Sin hora válida: no se puede activar el modo automático");
-      }
-    } else {
-      modo = MANUAL;
-      dcParar();
-      Serial.println("-> Modo MANUAL");
-    }
-    digitalWrite(LED_PIN, modo == AUTOMATICO);
+    cambiarModo(modo == MANUAL ? AUTOMATICO : MANUAL);
   }
   btnPrev = btn;
 
-  if (modo == MANUAL) modoManual(dt, x, y);
-  else modoAutomatico(dt);
+  // Mover el joystick cancela el parqueo
+  if (modo == PARQUEO && (x != 0 || y != 0)) cambiarModo(MANUAL);
+
+  switch (modo) {
+    case MANUAL:     modoManual(dt, x, y); break;
+    case AUTOMATICO: modoAutomatico(dt);   break;
+    case PARQUEO:    modoParqueo(dt);      break;
+  }
+
+  // Guardado de posición: 3 s después de detenerse, o cada 2 min si sigue moviéndose
+  if (ahora - ultimoMov > 3000) guardarPosicion(true);
+  else guardarPosicion();
+  guardarCorreccion();
+  guardarRam();
 
   if (ahora - ultimoPrint > 2000) {
     ultimoPrint = ahora;
-    Serial.printf("%s | sol az=%.1f el=%.1f | nema=%ld (%.1f°) | panel el=%.1f° | joy=%s\n",
-                  modo == AUTOMATICO ? "AUTO" : "MANUAL", objAz, objEl, posNema,
+    Serial.printf("%s | %s | sol az=%.1f el=%.1f | nema=%ld (%.1f°) | panel el=%.1f° | joy=%s\n",
+                  nombreModo(), horaOk() ? horaLocal().c_str() : "sin hora", objAz, objEl, posNema,
                   AZ_INICIAL + posNema / PASOS_POR_GRADO, elActual, senalOk ? "ok" : "sin señal");
+    Serial.printf("   LDR TL=%d TR=%d BL=%d BR=%d | corr az=%.1f el=%.1f | %s\n",
+                  ldr[0], ldr[1], ldr[2], ldr[3], corrAz, corrEl, ldrEstado);
   }
 }
