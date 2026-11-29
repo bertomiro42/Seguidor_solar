@@ -57,6 +57,8 @@
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
+#include <driver/gpio.h>
+#include <esp_rom_sys.h>
 
 // Debe ir ANTES de cualquier función: Arduino IDE genera prototipos automáticos arriba
 // del archivo y las funciones que usan "Modo" fallarían si el tipo se declara después.
@@ -64,8 +66,8 @@ enum Modo { MANUAL, AUTOMATICO, PARQUEO };
 
 // =================== CONFIGURACIÓN (EDITA ESTO) ===================
 // WiFi de tu casa: solo se usa al encender para obtener la hora (NTP)
-const char* WIFI_SSID = "Chapingo 2.0";
-const char* WIFI_PASS = "Chapingo";
+const char* WIFI_SSID = "TU_WIFI";
+const char* WIFI_PASS = "TU_PASSWORD";
 
 // Red propia del ESP32 para la página web (la contraseña debe tener 8 caracteres o más)
 const char* AP_SSID = "SeguidorSolar";
@@ -112,7 +114,7 @@ const double CORR_MAX = 5.0;             // corrección máxima acumulada (grado
 const bool   LDR_INVERTIR_AZ = false;    // pon true si el panel se aleja del sol en horizontal
 const bool   LDR_INVERTIR_EL = false;    // pon true si se aleja en vertical
 
-// Automático: el NEMA se mueve si falta al menos este número de pasos (en bloques de hasta 20)
+// Automático: el NEMA se mueve si falta al menos este número de pasos para llegar al objetivo
 const int PASOS_UMBRAL_AUTO = 4;
 // ====================================================================
 
@@ -128,9 +130,15 @@ const int PWM_FREQ = 1000, PWM_RES = 8;
 const int PWM_MIN  = 90;     // PWM mínimo para que el motor DC arranque
 const int PWM_AUTO = 220;    // PWM usado en automático y parqueo
 
-const unsigned long INTERVALO_LENTO_US = 2000, INTERVALO_RAPIDO_US = 300;   // NEMA manual
-const int PASOS_POR_BLOQUE = 20;                                            // NEMA automático
-const int PULSO_US = 600;
+// ---------- NEMA: pasos generados por un temporizador (sin vibración por irregularidades) ----------
+// Una interrupción a 20 kHz (cada 50 µs) genera los pulsos con tiempos exactos, aunque el
+// loop esté ocupado con WiFi, LDR, RTC, etc. Los periodos se dan en "ticks" de 50 µs.
+const int      TICK_US       = 50;
+const uint16_t PER_ARRANQUE  = 50;   // 2500 µs entre pasos (400 pasos/s): velocidad a la que arranca y se detiene
+const uint16_t PER_LENTO     = 40;   // joystick apenas inclinado (2000 µs, 500 pasos/s)
+const uint16_t PER_RAPIDO    = 14;   // joystick a fondo (700 µs, ~1430 pasos/s). Súbelo si pierde pasos o se traba
+const uint16_t PER_AUTO      = 20;   // automático y parqueo (1000 µs, 1000 pasos/s)
+const uint16_t RAMPA_PASOS   = 4;    // la velocidad cambia 1 tick cada este número de pasos (mayor = rampa más suave)
 
 // ---------- Objetos ----------
 ThreeWire rtcWire(RTC_DAT, RTC_CLK, RTC_RST);   // IO, SCLK, CE
@@ -164,7 +172,7 @@ void onRecibir(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 // ---------- Estado ----------
 Modo modo = MANUAL;
 
-long   posNema = 0;                // pasos desde AZ_INICIAL (+ = azimut creciente)
+volatile long posNema = 0;         // pasos desde AZ_INICIAL (+ = azimut creciente); lo actualiza la interrupción
 double elActual = EL_INICIAL;      // elevación estimada del panel (grados)
 
 double objAz = 0, objEl = 0;       // posición del sol
@@ -444,18 +452,116 @@ void dcMover(int dir, int pwm, unsigned long dt) {   // dir: +1 sube, -1 baja
   ultimoMov = millis();
 }
 
-// ---------- NEMA ----------
-bool nemaPaso(int dir, unsigned int altoUs, unsigned int bajoUs) {   // dir: +1 azimut crece
-  if ((dir > 0 && posNema >= LIMITE_PASOS) || (dir < 0 && posNema <= -LIMITE_PASOS)) return false;
-  digitalWrite(DIR_PIN, ((dir > 0) != INVERTIR_NEMA) ? HIGH : LOW);
-  delayMicroseconds(5);
-  digitalWrite(PUL_PIN, HIGH);
-  delayMicroseconds(altoUs);
-  digitalWrite(PUL_PIN, LOW);
-  if (bajoUs) delayMicroseconds(bajoUs);
-  posNema += dir;
-  ultimoMov = millis();
-  return true;
+// ---------- NEMA: generador de pasos con rampa (interrupción de temporizador) ----------
+// Dos formas de ordenarle al motor:
+//   nemaVelocidad(dir, periodo): gira en el sentido dir (-1, 0, +1) hasta que se pida otra cosa.
+//   nemaPosicion(destino, periodo): va hasta el destino (en pasos) y se detiene.
+// En ambos casos arranca a PER_ARRANQUE, acelera suavemente hasta el periodo pedido, y
+// frena antes de parar. Respeta los límites de ±LIMITE_PASOS.
+hw_timer_t* timerPaso = nullptr;
+portMUX_TYPE nemaMux = portMUX_INITIALIZER_UNLOCKED;
+
+volatile bool     stMoviendo = false;
+volatile bool     stModoPos = false;
+volatile int8_t   stDir = 0;          // sentido pedido (modo velocidad)
+volatile int8_t   stDirAct = 0;       // sentido en que se mueve ahora
+volatile long     stDestino = 0;      // destino (modo posición)
+volatile uint16_t stPerObj = PER_ARRANQUE;
+volatile uint16_t stPer = PER_ARRANQUE;
+volatile uint16_t stCont = 0;
+volatile uint16_t stRampa = 0;
+
+void IRAM_ATTR isrPaso() {
+  if (!stMoviendo) {
+    // Parado: decide si hay que arrancar
+    int8_t d;
+    if (stModoPos) {
+      long e = stDestino - posNema;
+      d = (e > 0) - (e < 0);
+    } else {
+      d = stDir;
+    }
+    if ((d > 0 && posNema >= LIMITE_PASOS) || (d < 0 && posNema <= -LIMITE_PASOS)) d = 0;
+    if (d == 0) return;
+    stDirAct = d;
+    gpio_set_level((gpio_num_t)DIR_PIN, ((d > 0) != INVERTIR_NEMA) ? 1 : 0);
+    stPer = PER_ARRANQUE;
+    stCont = 0;
+    stRampa = 0;
+    stMoviendo = true;
+    return;
+  }
+
+  if (++stCont < stPer) return;
+  stCont = 0;
+
+  // Pulso de paso (4 µs de ancho)
+  gpio_set_level((gpio_num_t)PUL_PIN, 1);
+  esp_rom_delay_us(4);
+  gpio_set_level((gpio_num_t)PUL_PIN, 0);
+  posNema = posNema + stDirAct;
+
+  // Tope mecánico
+  if ((stDirAct > 0 && posNema >= LIMITE_PASOS) || (stDirAct < 0 && posNema <= -LIMITE_PASOS)) {
+    stMoviendo = false;
+    return;
+  }
+
+  // ¿Hay que seguir en este sentido?
+  bool seguir;
+  long resto = 0;
+  if (stModoPos) {
+    resto = (stDestino - posNema) * stDirAct;
+    seguir = resto > 0;
+  } else {
+    seguir = (stDir == stDirAct);
+  }
+
+  // Frenar si ya no hay que seguir, o si se acerca al destino
+  bool frenar = !seguir;
+  if (seguir && stModoPos && stPer < PER_ARRANQUE) {
+    long pasosFreno = (long)(PER_ARRANQUE - stPer) * RAMPA_PASOS;
+    if (resto <= pasosFreno) frenar = true;
+  }
+
+  // Rampa: el periodo cambia 1 tick cada RAMPA_PASOS pasos
+  if (++stRampa >= RAMPA_PASOS) {
+    stRampa = 0;
+    if (frenar) {
+      if (stPer < PER_ARRANQUE) stPer = stPer + 1;
+    } else if (stPer > stPerObj) {
+      stPer = stPer - 1;
+    } else if (stPer < stPerObj) {
+      stPer = stPer + 1;
+    }
+  }
+
+  if (!seguir && (stModoPos || stPer >= PER_ARRANQUE)) stMoviendo = false;
+}
+
+void nemaVelocidad(int dir, uint16_t periodo) {
+  portENTER_CRITICAL(&nemaMux);
+  stModoPos = false;
+  stDir = (int8_t)dir;
+  if (dir != 0) stPerObj = periodo;
+  portEXIT_CRITICAL(&nemaMux);
+}
+
+void nemaPosicion(long destino, uint16_t periodo) {
+  portENTER_CRITICAL(&nemaMux);
+  stModoPos = true;
+  stDestino = destino;
+  stPerObj = periodo;
+  portEXIT_CRITICAL(&nemaMux);
+}
+
+bool nemaMoviendo() { return stMoviendo; }
+
+void nemaFijarPos(long p) {
+  portENTER_CRITICAL(&nemaMux);
+  posNema = p;
+  stDestino = p;
+  portEXIT_CRITICAL(&nemaMux);
 }
 
 // ---------- Cambio de modo ----------
@@ -477,20 +583,12 @@ bool cambiarModo(Modo m) {
 }
 
 // ---------- Modos ----------
-unsigned long ultimoPasoUs = 0;
-
 void modoManual(unsigned long dt, int x, int y) {
   if (y == 0) dcParar();
   else dcMover(y > 0 ? +1 : -1, map(abs(y), 1, 100, PWM_MIN, 255), dt);
 
-  if (x != 0) {
-    unsigned long intervalo = map(abs(x), 1, 100, INTERVALO_LENTO_US, INTERVALO_RAPIDO_US);
-    unsigned long ahora = micros();
-    if (ahora - ultimoPasoUs >= intervalo) {
-      ultimoPasoUs = ahora;
-      nemaPaso(x > 0 ? +1 : -1, 10, 0);
-    }
-  }
+  if (x == 0) nemaVelocidad(0, PER_LENTO);
+  else nemaVelocidad(x > 0 ? +1 : -1, (uint16_t)map(abs(x), 1, 100, PER_LENTO, PER_RAPIDO));
 }
 
 void modoAutomatico(unsigned long dt) {
@@ -498,10 +596,10 @@ void modoAutomatico(unsigned long dt) {
   long   destinoPasos = solArriba ? objPasos : 0;
   double destinoEl    = solArriba ? objElClamp : EL_INICIAL;
 
-  long errPasos = destinoPasos - posNema;
-  if (labs(errPasos) >= PASOS_UMBRAL_AUTO) {
-    long n = min(labs(errPasos), (long)PASOS_POR_BLOQUE);
-    for (long i = 0; i < n; i++) nemaPaso(errPasos > 0 ? +1 : -1, PULSO_US, PULSO_US);
+  // Si ya se mueve, mantiene el destino actualizado; si está parado, solo arranca
+  // cuando falta al menos PASOS_UMBRAL_AUTO pasos (evita arrancar por errores diminutos)
+  if (nemaMoviendo() || labs(destinoPasos - posNema) >= PASOS_UMBRAL_AUTO) {
+    nemaPosicion(destinoPasos, PER_AUTO);
   }
 
   double errEl = destinoEl - elActual;
@@ -510,11 +608,8 @@ void modoAutomatico(unsigned long dt) {
 }
 
 void modoParqueo(unsigned long dt) {
-  long errPasos = -posNema;
-  bool nemaListo = labs(errPasos) < PASOS_POR_BLOQUE;
-  if (!nemaListo) {
-    for (int i = 0; i < PASOS_POR_BLOQUE; i++) nemaPaso(errPasos > 0 ? +1 : -1, PULSO_US, PULSO_US);
-  }
+  nemaPosicion(0, PER_AUTO);
+  bool nemaListo = !nemaMoviendo() && labs(posNema) <= 1;
 
   double errEl = EL_INICIAL - elActual;
   bool elListo = fabs(errEl) <= TOL_EL;
@@ -649,7 +744,7 @@ void hCero() {
     server.send(409, "text/plain; charset=utf-8", "Cambia a modo manual primero");
     return;
   }
-  posNema = 0;
+  nemaFijarPos(0);
   elActual = EL_INICIAL;
   guardarPosicion(true);
   guardarRam(true);
@@ -682,6 +777,11 @@ void setup() {
   digitalWrite(ENA_TB_PIN, LOW);   // driver habilitado: mantiene posición (si se calienta, baja la corriente en los DIP)
 
   pinMode(LED_PIN, OUTPUT);
+
+  // Temporizador que genera los pasos del NEMA (interrupción cada TICK_US microsegundos)
+  timerPaso = timerBegin(1000000);                 // base de 1 MHz
+  timerAttachInterrupt(timerPaso, &isrPaso);
+  timerAlarm(timerPaso, TICK_US, true, 0);         // cada 50 µs, con recarga automática
 
   prefs.begin("solar", false);
   analogReadResolution(12);
@@ -811,6 +911,8 @@ void loop() {
     case AUTOMATICO: modoAutomatico(dt);   break;
     case PARQUEO:    modoParqueo(dt);      break;
   }
+
+  if (nemaMoviendo()) ultimoMov = millis();
 
   // Guardado de posición: 3 s después de detenerse, o cada 2 min si sigue moviéndose
   if (ahora - ultimoMov > 3000) guardarPosicion(true);
