@@ -60,11 +60,9 @@
 #include <driver/gpio.h>
 #include <esp_rom_sys.h>
 
-// Debe ir ANTES de cualquier función: Arduino IDE genera prototipos automáticos arriba
-// del archivo y las funciones que usan "Modo" fallarían si el tipo se declara después.
 enum Modo { MANUAL, AUTOMATICO, PARQUEO };
 
-// =================== CONFIGURACIÓN (EDITA ESTO) ===================
+// =================== CONFIGURACIÓN ===================
 // WiFi de tu casa: solo se usa al encender para obtener la hora (NTP)
 const char* WIFI_SSID = "TU_WIFI";
 const char* WIFI_PASS = "TU_PASSWORD";
@@ -73,7 +71,7 @@ const char* WIFI_PASS = "TU_PASSWORD";
 const char* AP_SSID = "SeguidorSolar";
 const char* AP_PASS = "solar1234";
 
-// Tus coordenadas (grados decimales; sur y oeste son negativos). Ejemplo: CDMX
+// Tus coordenadas (grados decimales; sur y oeste son negativos).
 const double LATITUD  = 19.491232;
 const double LONGITUD = -98.893116;
 const char*  TZ_STRING = "CST6";   // solo para mostrar la hora local (México centro = UTC-6)
