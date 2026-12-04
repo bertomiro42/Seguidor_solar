@@ -2,8 +2,6 @@
  * ESP32-C3 Super Mini - TRANSMISOR (joystick) -> envía por ESP-NOW
  * Core ESP32 Arduino 3.x
  *
- * En Arduino IDE: placa "ESP32C3 Dev Module" y "USB CDC On Boot: Enabled"
- * (si no, el Monitor Serial no muestra nada).
  *
  * CONEXIONES JOYSTICK
  *   VRx -> GPIO3
