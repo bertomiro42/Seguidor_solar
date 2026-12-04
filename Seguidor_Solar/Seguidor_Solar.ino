@@ -74,8 +74,8 @@ const char* AP_SSID = "SeguidorSolar";
 const char* AP_PASS = "solar1234";
 
 // Tus coordenadas (grados decimales; sur y oeste son negativos). Ejemplo: CDMX
-const double LATITUD  = 19.4326;
-const double LONGITUD = -99.1332;
+const double LATITUD  = 19.491232;
+const double LONGITUD = -98.893116;
 const char*  TZ_STRING = "CST6";   // solo para mostrar la hora local (México centro = UTC-6)
 
 // Posición 0 (la posición de reposo / inicial)
@@ -87,7 +87,7 @@ const bool INICIAR_EN_AUTO = false; // false = siempre arranca en manual (recome
 // ---- Eje horizontal (NEMA) ----
 const double PASOS_REV_MOTOR = 1600.0;   // 200 pasos x microstepping (según tus DIP)
 const double RELACION_REDUCTOR = 1.0;    // vueltas del motor por vuelta del eje (ej. 20 si hay reductor 20:1)
-const double AZ_MAX_DESVIO = 150.0;      // máximo giro desde AZ_INICIAL, en grados (protege cables)
+const double AZ_MAX_DESVIO = 720.0;      // máximo giro desde AZ_INICIAL, en grados (protege cables)
 const bool   INVERTIR_NEMA = false;
 
 // ---- Eje vertical (motor DC) ----
@@ -643,6 +643,8 @@ button{font:inherit;padding:12px;border-radius:10px;border:1px solid var(--bd);b
 button.p{background:var(--ac);color:#fff;border-color:var(--ac)}
 .b{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
 #msg{margin-top:10px;color:var(--mut);font-size:.85rem;min-height:1.2em}
+input{font:inherit;padding:10px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);width:100%}
+.h{margin-top:16px}.h small{display:block;color:var(--mut);margin-bottom:6px}
 </style></head><body>
 <h1>Seguidor solar</h1>
 <div class="grid">
@@ -667,10 +669,26 @@ button.p{background:var(--ac);color:#fff;border-color:var(--ac)}
 <button onclick="if(confirm('¿El panel está físicamente en la posición 0?'))act('/cero')">Fijar posición actual como 0</button>
 <button style="grid-column:1/-1" onclick="act('/corr0')">Reiniciar corrección de los LDR</button>
 </div>
+<div class="c h">
+<small>Ajustar la hora del seguidor</small>
+<div class="b" style="margin-top:0">
+<button class="p" style="grid-column:1/-1" onclick="horaDispositivo()">Usar la hora de este dispositivo</button>
+<input type="datetime-local" step="1" id="hm">
+<button onclick="horaManual()">Fijar esta hora</button>
+</div>
+</div>
 <div id="msg"></div>
 <script>
 const $=i=>document.getElementById(i);
 const f=(v,d)=>Number(v).toFixed(d)+'°';
+function horaDispositivo(){act('/hora?t='+Math.floor(Date.now()/1000));}
+function horaManual(){
+  const v=$('hm').value;
+  const t=Math.floor(new Date(v).getTime()/1000);
+  if(!v||isNaN(t)){$('msg').textContent='Elige una fecha y hora válidas';return;}
+  act('/hora?t='+t);
+}
+(function(){const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());$('hm').value=d.toISOString().slice(0,19);})();
 async function act(u){
   try{const r=await fetch(u,{method:'POST'});$('msg').textContent=await r.text();}
   catch(e){$('msg').textContent='Sin conexión';}
@@ -749,6 +767,29 @@ void hCero() {
   guardarPosicion(true);
   guardarRam(true);
   server.send(200, "text/plain; charset=utf-8", "Posición actual fijada como 0");
+}
+
+// Fija la hora desde la página. El navegador manda la hora como segundos UTC (epoch),
+// así que la zona horaria del celular no afecta el cálculo del sol.
+void hHora() {
+  long long t = atoll(server.arg("t").c_str());
+  if (t < 1700000000LL || t > 4102444800LL) {
+    server.send(400, "text/plain; charset=utf-8", "Hora no válida");
+    return;
+  }
+  ponerHoraSistema((time_t)t);
+  if (rtcOk) {
+    Rtc.SetIsWriteProtected(false);
+    Rtc.SetDateTime(RtcDateTime((uint32_t)t - EPOCH_2000));   // el RTC guarda UTC
+    Rtc.SetIsRunning(true);
+  }
+  fuenteHora = "Manual (web)";
+  ultimoCalculoSol = 0;   // recalcula la posición del sol de inmediato
+  char msg[100];
+  snprintf(msg, sizeof(msg), "Hora actualizada: %s%s", horaLocal().c_str(),
+           rtcOk ? " (guardada en el RTC)" : " (sin RTC: se perderá al reiniciar)");
+  Serial.println(msg);
+  server.send(200, "text/plain; charset=utf-8", msg);
 }
 
 void hCorr0() {
@@ -856,6 +897,7 @@ void setup() {
   server.on("/parquear", HTTP_POST, hParquear);
   server.on("/cero", HTTP_POST, hCero);
   server.on("/corr0", HTTP_POST, hCorr0);
+  server.on("/hora", HTTP_POST, hHora);
   server.begin();
 
   if (INICIAR_EN_AUTO) cambiarModo(AUTOMATICO);
