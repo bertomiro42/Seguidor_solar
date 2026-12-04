@@ -4,8 +4,6 @@
  * + página web con los datos del Monitor Serial.
  * Core ESP32 Arduino 3.x
  *
- * LIBRERÍAS (Gestor de bibliotecas de Arduino IDE): "Rtc by Makuna" (trae ThreeWire y RtcDS1302).
- * El resto (WiFi, WebServer, Preferences, ESP-NOW) viene con el core de ESP32.
  *
  * MODOS
  *   MANUAL      joystick: izquierda/derecha = NEMA, arriba/abajo = motor DC
@@ -33,7 +31,7 @@
  *   en flash. En manual y en parqueo los LDR solo se leen (se ven en la página).
  *
  * PÁGINA WEB
- *   El ESP32 crea su propia red WiFi (AP_SSID / AP_PASS). Conecta el celular y abre
+ *   El ESP32 crea su propia red WiFi. Conecta el celular y abre
  *   http://192.168.4.1
  *
  * CONEXIONES
